@@ -2,7 +2,7 @@
 # setup.sh - Tự động cài môi trường và tải QH Boost Pro trên Termux
 
 _qh_setup() {
-  local MAIN_URL="LINK_FILE_MAIN_CUA_BAN"
+  local MAIN_URL="https://raw.githubusercontent.com/cactovietnam/boost-device/main/qh_boost_pro.main"
   local INSTALL_DIR="/data/data/com.termux/files/home/qh_boost"
   local BIN_FILE="$INSTALL_DIR/main"
   local SHORTCUT="/data/data/com.termux/files/usr/bin/qhboost"
