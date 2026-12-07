@@ -1,0 +1,741 @@
+#!/system/bin/sh
+# qh_boost_pro.sh - Root Android Deep Booster + Interactive Menu
+# Tương thích chuẩn /system/bin/sh (mksh/toybox/busybox) cho Magisk / KernelSU / APatch / Termux
+
+# Tự động xin quyền root nếu chạy từ user thường
+if [ "$(id -u 2>/dev/null)" != "0" ]; then
+  if command -v su >/dev/null 2>&1; then
+    exec su -c "sh \"$0\" $*"
+  else
+    echo "[!] Cần quyền Root (su) để chạy script này."
+    exit 1
+  fi
+fi
+
+# ================= CẤU HÌNH ĐƯỜNG DẪN =================
+BASE_DIR="/data/local/tmp/qh_boost"
+CONF="$BASE_DIR/config.conf"
+WHITELIST="$BASE_DIR/whitelist.txt"
+TARGETS="$BASE_DIR/targets.txt"
+ORIG_SYS="$BASE_DIR/orig_sys.saved"
+LOG="$BASE_DIR/boost.log"
+PIDF="$BASE_DIR/boost.pid"
+TMP_ALL="$BASE_DIR/pkgs_all.tmp"
+TMP_VIEW="$BASE_DIR/pkgs_view.tmp"
+
+mkdir -p "$BASE_DIR"; chmod 700 "$BASE_DIR"
+JOURNAL="$BASE_DIR/journal.saved"
+WM_MARK="$BASE_DIR/wm.changed"
+
+# Màu ANSI (tự tắt nếu terminal không hỗ trợ)
+G='\033[1;32m'
+Y='\033[1;33m'
+R='\033[1;31m'
+C='\033[1;36m'
+W='\033[1;37m'
+D='\033[0;90m'
+N='\033[0m'
+
+# Giá trị mặc định
+BOOST_PROFILE="gaming"     # balanced | gaming | extreme
+BOOST_NICE="-15"
+BOOST_OOM="-900"
+BOOST_MASK=""              # vd: f0 (cpu4-7), để trống = không ghim
+BOOST_KILL_BG="0"          # 1 = tự kill app ngoài whitelist khi boost
+BOOST_INTERVAL="15"        # chu kỳ quét lại PID (giây)
+
+# Các gói cốt lõi luôn được bảo vệ khỏi lệnh force-stop
+KEEP_SYS_REGEX="termux|magisk|kernelsu|apatch|shizuku|vsphone|cloud|launcher|keyboard|inputmethod|gboard|laban|vpn|wireguard|clash|v2ray|nekobox|miui|systemui"
+
+# Khởi tạo file cấu hình lần đầu
+init_files() {
+  if [ ! -f "$CONF" ]; then
+    save_conf
+  else
+    . "$CONF"
+  fi
+  [ ! -f "$WHITELIST" ] && : > "$WHITELIST"
+  if [ ! -f "$TARGETS" ]; then
+    : > "$TARGETS"
+    if pm list packages -3 2>/dev/null | grep -q "com.roblox.client"; then
+      echo "com.roblox.client" > "$TARGETS"
+    fi
+  fi
+}
+
+save_conf() {
+  cat <<EOF > "$CONF"
+BOOST_PROFILE="$BOOST_PROFILE"
+BOOST_NICE="$BOOST_NICE"
+BOOST_OOM="$BOOST_OOM"
+BOOST_MASK="$BOOST_MASK"
+BOOST_KILL_BG="$BOOST_KILL_BG"
+BOOST_INTERVAL="$BOOST_INTERVAL"
+EOF
+}
+
+log() { echo "$(date +%T) | $*" >> "$LOG"; }
+# Ghi node, tự lưu giá trị gốc ở lần ghi đầu để reset chính xác
+w() {
+  [ -w "$1" ] || return 1
+  case "$1" in
+    /sys/*|/proc/sys/*|/dev/cpuctl/*|/dev/stune/*/schedtune.*)
+      if ! grep -qF "$1|" "$JOURNAL" 2>/dev/null; then
+        old=$(cat "$1" 2>/dev/null) && echo "$1|$old" >> "$JOURNAL"
+      fi ;;
+  esac
+  echo "$2" > "$1" 2>/dev/null
+}
+# Chống PID reuse sau reboot
+daemon_alive() {
+  dp=$(cat "$PIDF" 2>/dev/null)
+  [ -n "$dp" ] && tr '\0' ' ' < "/proc/$dp/cmdline" 2>/dev/null | grep -q " loop"
+}
+in_file() { [ -f "$1" ] && grep -Fx "$2" "$1" >/dev/null 2>&1; }
+add_line() { in_file "$1" "$2" || echo "$2" >> "$1"; }
+remove_line() {
+  [ -f "$1" ] || return
+  grep -Fxv "$2" "$1" > "$1.tmp" 2>/dev/null || :
+  mv "$1.tmp" "$1"
+}
+
+pause() {
+  printf "\n${D}Nhấn Enter để tiếp tục...${N}"
+  read -r _
+}
+
+# ================= TIỆN ÍCH HỆ THỐNG =================
+get_target_regex() {
+  if [ -s "$TARGETS" ]; then
+    grep -v '^$' "$TARGETS" | tr -d '\r' | tr '\n' '|' | sed 's/|$//'
+  else
+    echo "com.roblox.client"
+  fi
+}
+
+rpids() {
+  pk="$TARGETS"
+  ps -A -o PID,ARGS 2>/dev/null | while read -r pid a0 _; do
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    name=${a0%%:*}
+    if [ -s "$pk" ]; then in_file "$pk" "$name" && echo "$pid"
+    elif [ "$name" = "com.roblox.client" ]; then echo "$pid"
+    fi
+  done
+}
+
+bg_list() {
+  pm list packages -3 2>/dev/null | cut -d: -f2 | tr -d '\r' | sort | while read -r pkg; do
+    [ -z "$pkg" ] && continue
+    [ "$pkg" = "com.roblox.client" ] && continue
+    echo "$pkg" | grep -qiE "$KEEP_SYS_REGEX" && continue
+    in_file "$WHITELIST" "$pkg" && continue
+    in_file "$TARGETS" "$pkg" && continue
+    echo "$pkg"
+  done
+}
+
+# Lưu giá trị gốc 1 lần duy nhất trước khi can thiệp
+save_orig() {
+  if [ ! -f "$ORIG_SYS" ]; then
+    {
+      echo "ANIM_W=$(settings get global window_animation_scale 2>/dev/null)"
+      echo "ANIM_T=$(settings get global transition_animation_scale 2>/dev/null)"
+      echo "ANIM_A=$(settings get global animator_duration_scale 2>/dev/null)"
+    } > "$ORIG_SYS"
+  fi
+}
+
+# ================= LÕI TỐI ƯU SÂU (DEEP BOOST) =================
+tune_cpu() {
+  mode="$1"
+  n=0
+  for p in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+    [ -d "$p" ] || continue
+    mx=$(cat "$p/cpuinfo_max_freq" 2>/dev/null)
+    mn_hw=$(cat "$p/cpuinfo_min_freq" 2>/dev/null)
+    if [ "$mode" = "extreme" ]; then
+      w "$p/scaling_governor" "performance" && n=$((n+1))
+      [ -n "$mx" ] && w "$p/scaling_min_freq" "$mx"
+    elif [ "$mode" = "gaming" ]; then
+      # Không ép chết 100% min_freq để tránh bóp nhiệt, đẩy mức nền lên ~55% max
+      if [ -n "$mx" ] && [ "$mx" -gt 0 ] 2>/dev/null; then
+        mid=$((mx * 55 / 100))
+        [ -n "$mn_hw" ] && [ "$mid" -lt "$mn_hw" ] && mid="$mn_hw"
+        w "$p/scaling_min_freq" "$mid" && n=$((n+1))
+      fi
+      # Nếu kernel hỗ trợ sched_boost (Snapdragon)
+      w /proc/sys/kernel/sched_boost 1
+    fi
+  done
+
+  # Uclamp (Kernel 5.4+ Android 11-16)
+  if [ -d /dev/cpuctl/top-app ]; then
+    w /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 1
+    case "$mode" in
+      balanced) w /dev/cpuctl/top-app/cpu.uclamp.min 20 ;;
+      gaming)   w /dev/cpuctl/top-app/cpu.uclamp.min 45 ;;
+      extreme)  w /dev/cpuctl/top-app/cpu.uclamp.min 80 ;;
+    esac
+  fi
+  # Stune (Kernel cũ hơn)
+  if [ -d /dev/stune/top-app ]; then
+    case "$mode" in
+      balanced) w /dev/stune/top-app/schedtune.boost 10 ;;
+      gaming)   w /dev/stune/top-app/schedtune.boost 25 ;;
+      extreme)  w /dev/stune/top-app/schedtune.boost 50 ;;
+    esac
+    w /dev/stune/top-app/schedtune.prefer_idle 1
+  fi
+  log "CPU tuned ($mode, $n nodes)"
+}
+
+tune_gpu() {
+  mode="$1"
+  [ "$mode" = "balanced" ] && return
+
+  # Snapdragon Adreno
+  if [ -d /sys/class/kgsl/kgsl-3d0 ]; then
+    w /sys/class/kgsl/kgsl-3d0/force_bus_on 1
+    w /sys/class/kgsl/kgsl-3d0/force_clk_on 1
+    w /sys/class/kgsl/kgsl-3d0/force_rail_on 1
+    if [ "$mode" = "extreme" ]; then
+      w /sys/class/kgsl/kgsl-3d0/throttling 0
+      w /sys/class/kgsl/kgsl-3d0/devfreq/governor "performance"
+      w /sys/class/kgsl/kgsl-3d0/min_pwrlevel 0
+    fi
+  fi
+
+  # MediaTek / Exynos / Mali devfreq
+  for g in /sys/class/devfreq/*gpu* /sys/class/devfreq/*mali*; do
+    [ -d "$g" ] || continue
+    if [ "$mode" = "extreme" ]; then
+      w "$g/governor" "performance"
+      mx=$(cat "$g/max_freq" 2>/dev/null)
+      [ -n "$mx" ] && w "$g/min_freq" "$mx"
+    fi
+  done
+  log "GPU tuned ($mode)"
+}
+
+tune_vm_io_net() {
+  mode="$1"
+  # RAM / VM
+  w /proc/sys/vm/vfs_cache_pressure 60
+  w /proc/sys/vm/stat_interval 10
+  w /proc/sys/vm/dirty_ratio 20
+  w /proc/sys/vm/dirty_background_ratio 5
+
+  # I/O Block storage (tắt đếm thống kê giảm overhead CPU)
+  if [ "$mode" != "balanced" ]; then
+    for q in /sys/block/sd[a-z]/queue /sys/block/mmcblk[0-9]/queue /sys/block/dm-[0-9]*/queue; do
+      [ -d "$q" ] || continue
+      w "$q/iostats" 0
+      w "$q/add_random" 0
+      w "$q/read_ahead_kb" 256
+    done
+    # Mạng giảm độ trễ
+    w /proc/sys/net/ipv4/tcp_low_latency 1
+    w /proc/sys/net/ipv4/tcp_fastopen 3
+    settings put global wifi_sleep_policy 2 2>/dev/null
+    command -v iw >/dev/null 2>&1 && iw wlan0 set power_save off >/dev/null 2>&1
+  fi
+}
+
+sys_tweaks() {
+  save_orig
+  settings put global window_animation_scale 0
+  settings put global transition_animation_scale 0
+  settings put global animator_duration_scale 0
+  settings put global low_power 0 2>/dev/null
+  dumpsys deviceidle disable >/dev/null 2>&1
+
+  if [ "$BOOST_PROFILE" = "extreme" ]; then
+    cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1
+    cmd thermalservice override-status 0 >/dev/null 2>&1
+  fi
+
+  tune_cpu "$BOOST_PROFILE"
+  tune_gpu "$BOOST_PROFILE"
+  tune_vm_io_net "$BOOST_PROFILE"
+
+  # Kích hoạt Android Game Mode (Android 12+) cho từng Target app
+  if [ -s "$TARGETS" ]; then
+    while read -r pkg; do
+      [ -z "$pkg" ] && continue
+      cmd game mode performance "$pkg" >/dev/null 2>&1
+    done < "$TARGETS"
+  fi
+}
+
+tune_pid() {
+  pid="$1"
+  [ -d "/proc/$pid" ] || return
+
+  # Xác định mức ưu tiên theo profile
+  ni="$BOOST_NICE"
+  oom="$BOOST_OOM"
+  case "$BOOST_PROFILE" in
+    balanced) ni="-10"; oom="-700" ;;
+    extreme)  ni="-18"; oom="-950" ;;
+  esac
+
+  # Chỉ renice nếu nice hiện tại lớn hơn mục tiêu (tránh lỗi renice tương đối)
+  cur_ni=$(ps -p "$pid" -o NI 2>/dev/null | tail -1 | tr -d ' ')
+  if [ -n "$cur_ni" ] && [ "$cur_ni" -gt "$ni" ] 2>/dev/null; then
+    for t in /proc/$pid/task/*; do
+      tid=${t##*/}
+      renice -n "$ni" -p "$tid" >/dev/null 2>&1 || renice "$ni" "$tid" >/dev/null 2>&1
+    done
+  fi
+
+  ionice -c 2 -n 0 -p "$pid" >/dev/null 2>&1
+  [ "$oom" != "0" ] && w "/proc/$pid/oom_score_adj" "$oom"
+
+  for g in /dev/cpuset/top-app /dev/stune/top-app /dev/cpuctl/top-app; do
+    for f in cgroup.procs tasks; do
+      [ -w "$g/$f" ] && { echo "$pid" > "$g/$f" 2>/dev/null; break; }
+    done
+  done
+
+  [ -n "$BOOST_MASK" ] && taskset -ap "$BOOST_MASK" "$pid" >/dev/null 2>&1
+}
+
+clean_ram_bg() {
+  cnt=0
+  am kill-all >/dev/null 2>&1
+  for p in $(bg_list); do
+    am force-stop "$p" >/dev/null 2>&1
+    cnt=$((cnt+1))
+  done
+  log "Dọn RAM & force-stop $cnt app nền"
+  echo "$cnt"
+}
+
+apply_once() {
+  sys_tweaks
+  [ "$BOOST_KILL_BG" = "1" ] && clean_ram_bg >/dev/null
+  for p in $(rpids); do tune_pid "$p"; done
+}
+
+loop_daemon() {
+  w "/proc/$$/oom_score_adj" -900
+  sys_tweaks
+  [ "$BOOST_KILL_BG" = "1" ] && clean_ram_bg >/dev/null
+  last=""; tick=0
+  while true; do
+    [ -f "$CONF" ] && . "$CONF"
+    sig=$(rpids | sort | tr '\n' ' ')
+    tick=$((tick+1))
+    if [ "$sig" != "$last" ] || [ $((tick % 3)) -eq 0 ]; then
+      for p in $sig; do tune_pid "$p"; done
+      [ "$sig" != "$last" ] && [ -n "$sig" ] && log "Boost PID ($BOOST_PROFILE): $sig"
+      last="$sig"
+    fi
+    if [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 524288 ]; then mv -f "$LOG" "$LOG.1"; fi
+    case "$BOOST_INTERVAL" in ''|0|*[!0-9]*) BOOST_INTERVAL=15 ;; esac
+    sleep "$BOOST_INTERVAL"
+  done
+}
+
+start_daemon() {
+  if daemon_alive; then
+    printf "${Y}[=] Boost nền đang chạy sẵn (PID %s)${N}\n" "$(cat "$PIDF")"
+    return
+  fi
+  SS=""; command -v setsid >/dev/null 2>&1 && SS="setsid"
+  nohup $SS sh "$0" loop >/dev/null 2>&1 &
+  echo "$!" > "$PIDF"
+  printf "${G}[+] Đã bật Boost nền [%s] (PID %s)${N}\n" "$BOOST_PROFILE" "$!"
+}
+
+stop_daemon() {
+  if [ -f "$PIDF" ]; then
+    kill "$(cat "$PIDF")" 2>/dev/null
+    rm -f "$PIDF"
+  fi
+ pkill -f "qh_boost/main loop" 2>/dev/null
+  printf "${Y}[+] Đã dừng vòng lặp Boost nền.${N}\n"
+}
+
+reset_all() {
+  stop_daemon >/dev/null 2>&1
+  if [ -f "$ORIG_SYS" ]; then
+    . "$ORIG_SYS"
+    settings put global window_animation_scale "${ANIM_W:-1}"
+    settings put global transition_animation_scale "${ANIM_T:-1}"
+    settings put global animator_duration_scale "${ANIM_A:-1}"
+  else
+    settings put global window_animation_scale 1
+    settings put global transition_animation_scale 1
+    settings put global animator_duration_scale 1
+  fi
+
+  dumpsys deviceidle enable >/dev/null 2>&1
+  cmd power set-fixed-performance-mode-enabled false >/dev/null 2>&1
+  cmd thermalservice reset >/dev/null 2>&1
+
+  if [ -f "$JOURNAL" ]; then
+    while IFS='|' read -r node old; do
+      [ -w "$node" ] && echo "$old" > "$node" 2>/dev/null
+    done < "$JOURNAL"
+    rm -f "$JOURNAL"
+  fi
+
+  if [ -s "$TARGETS" ]; then
+    while read -r pkg; do
+      [ -z "$pkg" ] && continue
+      cmd game mode standard "$pkg" >/dev/null 2>&1
+      cmd game set --downscale disable "$pkg" >/dev/null 2>&1
+    done < "$TARGETS"
+  fi
+
+  if [ -f "$WM_MARK" ]; then
+    wm size reset >/dev/null 2>&1; rm -f "$WM_MARK"
+  fi
+  rm -f "$ORIG_SYS"
+  printf "${G}[+] Đã hoàn tác toàn bộ thông số về mặc định an toàn.${N}\n"
+}
+
+# ================= PROBE & TRẠNG THÁI =================
+show_status() {
+  clear
+  printf "${C}================ TRẠNG THÁI HỆ THỐNG ================${N}\n"
+  if daemon_alive; then
+    printf "  Daemon nền : ${G}ĐANG CHẠY${N} (PID %s | Profile: ${Y}%s${N})\n" "$(cat "$PIDF")" "$BOOST_PROFILE"
+  else
+    printf "  Daemon nền : ${R}ĐÃ TẮT${N} (Profile chọn sẵn: ${Y}%s${N})\n" "$BOOST_PROFILE"
+  fi
+
+  # RAM trống
+  mem_avail=$(grep -i "MemAvailable:" /proc/meminfo 2>/dev/null | tr -dc '0-9')
+  mem_total=$(grep -i "MemTotal:" /proc/meminfo 2>/dev/null | tr -dc '0-9')
+  if [ -n "$mem_avail" ] && [ -n "$mem_total" ]; then
+    printf "  RAM trống  : ${W}%d MB${N} / %d MB\n" $((mem_avail/1024)) $((mem_total/1024))
+  fi
+
+  # Nhiệt độ Pin
+  btemp=$(dumpsys battery 2>/dev/null | grep -i "temperature:" | head -1 | tr -dc '0-9')
+  [ -n "$btemp" ] && printf "  Nhiệt Pin  : ${Y}%d.%d°C${N}\n" $((btemp/10)) $((btemp%10))
+
+  # CPU Governor & xung
+  gov0=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "N/A")
+  cur0=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)
+  cur7=$(cat /sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq 2>/dev/null)
+  printf "  CPU Gov    : ${W}%s${N}" "$gov0"
+  [ -n "$cur0" ] && printf " | cpu0: %d MHz" $((cur0/1000))
+  [ -n "$cur7" ] && printf " | cpu7: %d MHz" $((cur7/1000))
+  printf "\n"
+
+  # Uclamp
+  [ -f /dev/cpuctl/top-app/cpu.uclamp.min ] && printf "  Uclamp min : ${W}%s${N}\n" "$(cat /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null)"
+
+  # Tiến trình Target đang chạy
+  printf "\n${C}--- Tiến trình Target đang hoạt động ---${N}\n"
+  found=0
+  for pid in $(rpids); do
+    found=1
+    pname=$(cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' | cut -c1-35)
+    ni=$(ps -p "$pid" -o NI 2>/dev/null | tail -1 | tr -d ' ')
+    oom=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)
+    printf "  PID %-6s | NI=%-4s | OOM=%-5s | %s\n" "$pid" "$ni" "$oom" "$pname"
+  done
+  [ "$found" = "0" ] && printf "  ${D}(Chưa có ứng dụng mục tiêu nào đang mở)${N}\n"
+
+  printf "\n${C}--- Log gần nhất ---${N}\n"
+  [ -f "$LOG" ] && tail -5 "$LOG" || echo "  (Trống)"
+}
+
+probe() {
+  ok() { printf "  ${G}[OK]${N} %s\n" "$*"; }
+  no() { printf "  ${R}[--]${N} %s\n" "$*"; }
+  clear
+  printf "${C}================ KIỂM TRA KHẢ NĂNG MÁY (PROBE) ================${N}\n"
+  echo "  UID: $(id -u) | Android: $(getprop ro.build.version.release) | Kernel: $(uname -r)"
+  echo "  SoC: $(getprop ro.board.platform) | Cores: $(grep -c '^processor' /proc/cpuinfo 2>/dev/null)"
+  echo
+
+  sleep 30 & tp=$!
+  renice -n -10 -p "$tp" >/dev/null 2>&1
+  a=$(ps -p "$tp" -o NI 2>/dev/null | tail -1 | tr -d ' ')
+  [ -n "$a" ] && [ "$a" != "0" ] && ok "renice hoạt động (nice=$a)" || no "renice bị chặn ($a)"
+
+  echo -800 > "/proc/$tp/oom_score_adj" 2>/dev/null
+  v=$(cat "/proc/$tp/oom_score_adj" 2>/dev/null)
+  [ "$v" = "-800" ] && ok "oom_score_adj ghi được" || no "oom_score_adj bị chặn ($v)"
+
+  taskset -p f0 "$tp" >/dev/null 2>&1
+  m=$(taskset -p "$tp" 2>/dev/null | tr -d '\n')
+  echo "$m" | grep -qi "f0" && ok "taskset ghim nhân CPU được" || no "taskset không ghim được"
+  kill "$tp" 2>/dev/null
+
+  g=/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+  [ -w "$g" ] && ok "CPU cpufreq ghi được (hiện: $(cat "$g"))" || no "CPU cpufreq không ghi được (máy ảo/cloud hoặc kernel khóa)"
+
+  [ -w /dev/cpuctl/top-app/cpu.uclamp.min ] && ok "Uclamp hỗ trợ (kernel đời mới)" || no "Không có Uclamp"
+  [ -d /sys/class/kgsl/kgsl-3d0 ] && ok "Phát hiện GPU Adreno (tinh chỉnh sâu OK)" || {
+    ls -d /sys/class/devfreq/*gpu* /sys/class/devfreq/*mali* >/dev/null 2>&1 && ok "Phát hiện GPU Mali/Devfreq" || no "Không tìm thấy node GPU"
+  }
+  cmd game help >/dev/null 2>&1 && ok "Android GameManager API hỗ trợ (Game Mode & Downscale)" || no "Không hỗ trợ cmd game (Android < 12)"
+  cmd thermalservice 2>&1 | head -1 | grep -qi "unknown\|not found" && no "Không có thermalservice" || ok "cmd thermalservice có sẵn"
+}
+
+# ================= MENU CHỌN ỨNG DỤNG (WHITELIST / TARGET) =================
+app_selector_menu() {
+  title="$1"
+  list_file="$2"
+  tag="$3"
+  filter=""
+
+  # Lấy danh sách app bên thứ 3
+  pm list packages -3 2>/dev/null | cut -d: -f2 | tr -d '\r' | sort > "$TMP_ALL"
+
+  while true; do
+    clear
+    printf "${C}================ %s ================${N}\n" "$title"
+    if [ -n "$filter" ]; then
+      grep -i "$filter" "$TMP_ALL" > "$TMP_VIEW"
+      printf "  Đang lọc: ${Y}%s${N} (gõ 'f' để hiện lại tất cả)\n" "$filter"
+    else
+      cp "$TMP_ALL" "$TMP_VIEW"
+    fi
+
+    total=$(wc -l < "$TMP_VIEW" | tr -d ' ')
+    if [ "$total" = "0" ]; then
+      printf "\n  ${R}Không tìm thấy ứng dụng nào khớp bộ lọc.${N}\n"
+    else
+      i=0
+      while read -r pkg; do
+        [ -z "$pkg" ] && continue
+        i=$((i+1))
+        if in_file "$list_file" "$pkg"; then
+          printf "  ${G}%3d) [%s]${N} %s\n" "$i" "$tag" "$pkg"
+        else
+          printf "  ${D}%3d) [  ]${N} %s\n" "$i" "$pkg"
+        fi
+      done < "$TMP_VIEW"
+    fi
+
+    printf "\n${Y}Lệnh:${N}\n"
+    echo "  • Nhập số để bật/tắt (nhập nhiều số cách nhau, vd: 1 4 7)"
+    echo "  • f <từ khóa> : Tìm app (vd: f roblox) | f : Bỏ lọc"
+    echo "  • all : Chọn hết đang hiện | clear : Xóa sạch danh sách"
+    echo "  • 0 : Quay lại Menu chính"
+    printf "\nChọn > "
+    read -r choice
+
+    case "$choice" in
+      0|"") break ;;
+      clear) : > "$list_file" ;;
+      all)
+        while read -r pkg; do
+          [ -n "$pkg" ] && add_line "$list_file" "$pkg"
+        done < "$TMP_VIEW"
+        ;;
+      f) filter="" ;;
+      f\ *) filter=$(echo "$choice" | cut -d' ' -f2-) ;;
+      *)
+        for num in $choice; do
+          case "$num" in
+            ''|*[!0-9]*) continue ;;
+          esac
+          pkg=$(sed -n "${num}p" "$TMP_VIEW")
+          [ -z "$pkg" ] && continue
+          if in_file "$list_file" "$pkg"; then
+            remove_line "$list_file" "$pkg"
+          else
+            add_line "$list_file" "$pkg"
+          fi
+        done
+        ;;
+    esac
+  done
+}
+
+# ================= MENU TỐI ƯU SÂU CHUYÊN BIỆT =================
+menu_deep_tools() {
+  while true; do
+    clear
+    printf "${C}================ TỐI ƯU SÂU CHUYÊN BIỆT ================${N}\n"
+    printf "  1) Đổi mức Boost Profile (hiện tại: ${Y}%s${N})\n" "$BOOST_PROFILE"
+    printf "  2) Hạ độ phân giải RIÊNG từng game (Game Downscale - Android 13+)\n"
+    printf "  3) Biên dịch AOT tốc độ cao (cmd package compile -m speed)\n"
+    printf "  4) Ghim nhân CPU (CPU Affinity Mask - hiện: ${Y}%s${N})\n" "${BOOST_MASK:-Tắt}"
+    printf "  5) Bật/Tắt tự động Kill app nền khi Boost (hiện: ${Y}%s${N})\n" "$BOOST_KILL_BG"
+    printf "  6) Đổi độ phân giải toàn màn hình (wm size) / Reset\n"
+    printf "  0) Quay lại\n"
+    printf "\nChọn > "
+    read -r ch
+    case "$ch" in
+      1)
+        echo "  1) balanced (Mát máy, treo lâu)"
+        echo "  2) gaming   (Cân bằng mạnh, khuyên dùng)"
+        echo "  3) extreme  (Khô máu max xung CPU/GPU - cần tản nhiệt)"
+        printf "Chọn mức > "
+        read -r p
+        case "$p" in
+          1) BOOST_PROFILE="balanced" ;;
+          2) BOOST_PROFILE="gaming" ;;
+          3) BOOST_PROFILE="extreme" ;;
+        esac
+        save_conf
+        ;;
+      2)
+        if [ ! -s "$TARGETS" ]; then
+          printf "${R}Chưa có app nào trong Target Boost (mục 3 ở Menu chính).${N}\n"
+          pause; continue
+        fi
+        echo "Các Target app hiện tại:"
+        nl -w2 -s') ' "$TARGETS"
+        printf "Nhập số app (hoặc 0 hủy) > "
+        read -r n
+        pkg=$(sed -n "${n}p" "$TARGETS")
+        [ -z "$pkg" ] && continue
+        echo "Chọn tỉ lệ render cho $pkg (càng thấp GPU càng nhẹ):"
+        echo "  1) 0.9  |  2) 0.8 (Đẹp & mượt)  |  3) 0.7 (Rất mượt)  |  4) 0.6  |  5) Tắt (Gốc)"
+        printf "Chọn > "
+        read -r s
+        val=""
+        case "$s" in
+          1) val="0.9" ;; 2) val="0.8" ;; 3) val="0.7" ;; 4) val="0.6" ;; 5) val="disable" ;;
+        esac
+        if [ -n "$val" ]; then
+          cmd game set --mode performance --downscale "$val" "$pkg" 2>&1
+          printf "${G}[+] Đã áp dụng downscale=%s cho %s${N}\n" "$val" "$pkg"
+          pause
+        fi
+        ;;
+      3)
+        if [ ! -s "$TARGETS" ]; then
+          printf "${R}Chưa có app nào trong Target Boost.${N}\n"
+          pause; continue
+        fi
+        nl -w2 -s') ' "$TARGETS"
+        printf "Chọn số app cần biên dịch AOT (sẽ mất 10-40 giây) > "
+        read -r n
+        pkg=$(sed -n "${n}p" "$TARGETS")
+        [ -z "$pkg" ] && continue
+        printf "${Y}[*] Đang biên dịch %s sang native (speed)...${N}\n" "$pkg"
+        cmd package compile -m speed -f "$pkg"
+        printf "${G}[+] Hoàn tất biên dịch!${N}\n"
+        pause
+        ;;
+      4)
+        cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)
+        echo "Máy có $cores nhân CPU."
+        echo "Gợi ý mask hex (máy 8 nhân): f0 = nhân 4-7 | c0 = nhân 6-7 | fe = nhân 1-7 | để trống = tắt"
+        printf "Nhập hex mask > "
+        read -r m
+        BOOST_MASK="$m"
+        save_conf
+        ;;
+      5)
+        [ "$BOOST_KILL_BG" = "1" ] && BOOST_KILL_BG="0" || BOOST_KILL_BG="1"
+        save_conf
+        ;;
+      6)
+        echo "Hiện tại: $(wm size 2>/dev/null | tr '\n' ' ')"
+        printf "Nhập kích thước mới (vd: 720x1600) hoặc gõ 'reset' > "
+        read -r sz
+        if [ "$sz" = "reset" ]; then
+          wm size reset; wm density reset
+        elif [ -n "$sz" ]; then
+          wm size "$sz" && : > "$WM_MARK"
+        fi
+        pause
+        ;;
+      0|"") break ;;
+    esac
+  done
+}
+
+# ================= MENU CHÍNH =================
+main_menu() {
+  while true; do
+    clear
+    wl_cnt=$(grep -c '[^[:space:]]' "$WHITELIST" 2>/dev/null)
+    tg_cnt=$(grep -c '[^[:space:]]' "$TARGETS" 2>/dev/null)
+    if daemon_alive; then
+      st="${G}ĐANG CHẠY${N}"
+    else
+      st="${R}ĐANG TẮT${N}"
+    fi
+
+    printf "${C}╔══════════════════════════════════════════════════╗${N}\n"
+    printf "${C}║${N}       ${W}QH BOOST PRO - ROOT ANDROID BOOSTER${N}        ${C}║${N}\n"
+    printf "${C}╚══════════════════════════════════════════════════╝${N}\n"
+    printf "  Trạng thái: %b | Mức: ${Y}%s${N} | Target: ${G}%s${N} | Whitelist: ${C}%s${N}\n\n" "$st" "$BOOST_PROFILE" "$tg_cnt" "$wl_cnt"
+
+    printf "  ${G}1)${N} Boost máy (Chạy 1 lần hoặc Bật vòng nền Daemon)\n"
+    printf "  ${C}2)${N} Quản lý Whitelist (Chọn app KHÔNG bị tắt ngầm)\n"
+    printf "  ${Y}3)${N} Quản lý Target Boost (Chọn game/app ưu tiên tối đa)\n"
+    printf "  ${W}4)${N} Dọn RAM & Force-stop app nền ngay\n"
+    printf "  ${W}5)${N} Tối ưu sâu (Profile / Game Downscale / AOT / CPU Mask)\n"
+    printf "  ${W}6)${N} Xem Trạng thái (Status) & Kiểm tra máy (Probe)\n"
+    printf "  ${R}7)${N} Dừng Boost nền (Off) / Hoàn tác về mặc định (Reset)\n"
+    printf "  ${D}0)${N} Thoát\n\n"
+    printf "Chọn mục [0-7] > "
+    read -r opt
+
+    case "$opt" in
+      1)
+        echo
+        echo "  1) Bật Boost chạy nền (khuyên dùng - tự bắt lại PID khi vào game)"
+        echo "  2) Áp dụng Boost 1 lần ngay lập tức"
+        printf "Chọn > "
+        read -r bopt
+        case "$bopt" in
+          1) start_daemon; pause ;;
+          2) apply_once; printf "${G}[+] Đã áp dụng Boost [%s] 1 lần!${N}\n" "$BOOST_PROFILE"; pause ;;
+        esac
+        ;;
+      2) app_selector_menu "QUẢN LÝ WHITELIST (CHỐNG TẮT NGẦM)" "$WHITELIST" "WL" ;;
+      3) app_selector_menu "QUẢN LÝ TARGET BOOST (ƯU TIÊN TỐI ĐA)" "$TARGETS" "GO" ;;
+      4)
+        printf "${Y}[*] Đang dọn bộ nhớ đệm & tắt app nền ngoài Whitelist...${N}\n"
+        killed=$(clean_ram_bg)
+        printf "${G}[+] Đã đóng %s ứng dụng nền.${N}\n" "$killed"
+        pause
+        ;;
+      5) menu_deep_tools ;;
+      6)
+        echo
+        echo "  1) Xem trạng thái hiện tại (RAM, Nhiệt độ, CPU, PID)"
+        echo "  2) Chạy Probe kiểm tra quyền ghi thực tế của máy"
+        printf "Chọn > "
+        read -r sopt
+        case "$sopt" in
+          1) show_status; pause ;;
+          2) probe; pause ;;
+        esac
+        ;;
+      7)
+        echo
+        echo "  1) Chỉ dừng Boost chạy nền (Off)"
+        echo "  2) Dừng & Hoàn tác TOÀN BỘ về mặc định gốc (Reset)"
+        printf "Chọn > "
+        read -r ropt
+        case "$ropt" in
+          1) stop_daemon; pause ;;
+          2) reset_all; pause ;;
+        esac
+        ;;
+      0) exit 0 ;;
+    esac
+  done
+}
+
+# ================= KHỞI CHẠY =================
+init_files
+case "$1" in
+  ""|menu) main_menu ;;
+  probe)   probe ;;
+  once)    apply_once; echo "[+] Boost 1 lần xong ($BOOST_PROFILE)" ;;
+  on)      start_daemon ;;
+  loop)    loop_daemon ;;
+  off)     stop_daemon ;;
+  status)  show_status ;;
+  clean)   clean_ram_bg >/dev/null; echo "[+] Đã dọn RAM & app nền" ;;
+  reset)   reset_all ;;
+  *)       echo "Dùng: sh $0 [menu|probe|once|on|off|status|clean|reset]" ;;
+esac
